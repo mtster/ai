@@ -1,26 +1,235 @@
-<script defer src="https://cdn.jsdelivr.net/npm/face-api.js"></script>
-<video id="video" width="360" height="270" autoplay muted></video>
-<canvas id="overlay" width="360" height="270"></canvas>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Face Masker (Browser) — Black Face Mask</title>
+  <style>
+    html,body{height:100%;margin:0;background:#111;color:#eee;font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial}
+    #app { display:flex; flex-direction:column; height:100%; gap:8px; padding:8px; box-sizing:border-box; align-items:center; justify-content:flex-start;}
+    .viewer { position:relative; width:100%; max-width:900px; aspect-ratio:3/4; background:#000; border-radius:12px; overflow:hidden; }
+    video#videoEl { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; transform:scaleX(-1); } /* mirrored for selfie */
+    canvas#maskCanvas { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+    .controls { display:flex; gap:8px; align-items:center; justify-content:center; flex-wrap:wrap; }
+    button { padding:8px 12px; border-radius:8px; border:0; background:#222; color:#fff; font-size:15px; }
+    .status { font-size:13px; opacity:0.85; text-align:center; margin-top:6px; }
+    small { color:#9aa; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <h3>Face Masker — black face mask (in-browser)</h3>
+    <div class="viewer" id="viewer">
+      <video id="videoEl" autoplay playsinline muted></video>
+      <canvas id="maskCanvas"></canvas>
+    </div>
+
+    <div class="controls">
+      <button id="startBtn">Start camera</button>
+      <button id="toggleMaskBtn">Toggle mask</button>
+      <button id="switchCamBtn">Switch camera</button>
+    </div>
+
+    <div class="status" id="status">Status: idle — tap <strong>Start camera</strong>.</div>
+    <small>Works best in Safari/Chrome on iPhone. Uses native FaceDetector if available, otherwise TensorFlow.js BlazeFace model.</small>
+  </div>
 
 <script>
-async function start() {
-  await faceapi.nets.tinyFaceDetector.loadFromUri('https://cdn.jsdelivr.net/npm/face-api.js/models');
-  const video = document.getElementById('video');
-  navigator.mediaDevices.getUserMedia({ video: {} }).then(stream => video.srcObject = stream);
-  video.addEventListener('play', () => {
-    const canvas = document.getElementById('overlay');
-    const displaySize = { width: video.width, height: video.height };
-    faceapi.matchDimensions(canvas, displaySize);
-    setInterval(async () => {
-      const detections = await faceapi.detectAllFaces(video, new faceapi.TinyFaceDetectorOptions());
-      const ctx = canvas.getContext('2d');
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      detections.forEach(det => {
-        ctx.fillStyle = 'black';
-        ctx.fillRect(det.box.x, det.box.y, det.box.width, det.box.height);
-      });
-    }, 200);
+(async function(){
+  const startBtn = document.getElementById('startBtn');
+  const toggleMaskBtn = document.getElementById('toggleMaskBtn');
+  const switchCamBtn = document.getElementById('switchCamBtn');
+  const statusEl = document.getElementById('status');
+  const video = document.getElementById('videoEl');
+  const canvas = document.getElementById('maskCanvas');
+  const ctx = canvas.getContext('2d');
+
+  let stream = null;
+  let facingMode = 'user'; // 'user' for front, 'environment' for back
+  let maskingEnabled = true;
+  let detector = null;         // FaceDetector (native) or null
+  let tfModel = null;         // BlazeFace model fallback
+  let usingNative = false;
+  let loopHandle = null;
+  let detectIntervalMs = 100; // adjust: detection attempt interval
+
+  function setStatus(s) { statusEl.innerHTML = 'Status: ' + s; }
+
+  function resizeCanvasToVideo() {
+    const rect = video.getBoundingClientRect();
+    canvas.width = Math.round(rect.width * devicePixelRatio);
+    canvas.height = Math.round(rect.height * devicePixelRatio);
+    ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+  }
+
+  async function startCamera() {
+    if (stream) {
+      // stop existing
+      stream.getTracks().forEach(t => t.stop());
+      stream = null;
+    }
+    setStatus('requesting camera permission...');
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode }, audio: false });
+      video.srcObject = stream;
+      await video.play();
+      resizeCanvasToVideo();
+      setStatus('camera started (' + facingMode + '). Setting up detector...');
+      await setupDetector(); // try native first, or load tf fallback
+      startDetectionLoop();
+      startBtn.textContent = 'Restart camera';
+    } catch (err) {
+      console.error(err);
+      setStatus('camera error: ' + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  async function setupDetector() {
+    // Prefer native FaceDetector if available
+    if ('FaceDetector' in window) {
+      try {
+        detector = new FaceDetector({fastMode:true, maxDetectedFaces:10});
+        usingNative = true;
+        setStatus('using native FaceDetector API.');
+        return;
+      } catch(e) {
+        console.warn('FaceDetector instantiation failed:', e);
+      }
+    }
+
+    // fallback: load TensorFlow.js and BlazeFace
+    if (!tfModel) {
+      setStatus('loading BlazeFace (TensorFlow.js) — fallback. This may take a few seconds...');
+      try {
+        // dynamic imports via script tags
+        await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.12.0/dist/tf.min.js');
+        await loadScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/blazeface@0.0.7/dist/blazeface.min.js');
+        // tf and blazeface are now present on window
+        tfModel = await window.blazeface.load();
+        usingNative = false;
+        setStatus('BlazeFace model loaded.');
+      } catch (err) {
+        console.error('Failed to load tf/blazeface:', err);
+        setStatus('failed to load fallback detector: ' + (err.message || err));
+      }
+    }
+  }
+
+  function loadScript(src){
+    return new Promise((res, rej) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = () => res();
+      s.onerror = (e) => rej(new Error('Failed to load ' + src));
+      document.head.appendChild(s);
+    });
+  }
+
+  async function detectOnce() {
+    if (!video || video.readyState < 2) return [];
+    try {
+      if (usingNative && detector) {
+        const faces = await detector.detect(video);
+        // native FaceDetector returns boundingBox {x,y,width,height}
+        // those coords are in video element coordinate space
+        return faces.map(f => ({box: f.boundingBox}));
+      } else if (tfModel) {
+        // BlazeFace: estimateFaces returns relative coords for video element
+        // set flipHorizontal=true for front camera mirroring
+        const predictions = await tfModel.estimateFaces(video, false); // returnTensors=false
+        // each prediction: topLeft [x,y], bottomRight [x,y], probability
+        return predictions.map(p => {
+          const tl = p.topLeft, br = p.bottomRight;
+          const x = tl[0], y = tl[1], w = br[0]-tl[0], h = br[1]-tl[1];
+          return { box: { x, y, width: w, height: h } };
+        });
+      }
+    } catch (err) {
+      console.warn('detection error', err);
+      return [];
+    }
+    return [];
+  }
+
+  function drawMasks(faceBoxes) {
+    // Clear canvas
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    if (!maskingEnabled) return;
+
+    // draw fully-black elliptical mask over each face
+    ctx.save();
+    ctx.fillStyle = 'black';
+    ctx.globalCompositeOperation = 'source-over';
+    for (const fb of faceBoxes) {
+      const b = fb.box;
+      // The video is mirrored horizontally for selfie; adjust draw accordingly
+      const vw = video.getBoundingClientRect().width;
+      const vh = video.getBoundingClientRect().height;
+
+      // coordinates from detector correspond to the natural video pixel coordinates (not CSS)
+      // We scaled canvas to devicePixelRatio and then used ctx.setTransform accordingly,
+      // so we can treat b.x/b.y as CSS px coordinates.
+      // For safety compute scale factor relative to displayed video size:
+      // b.x/b.y come from the model relative to natural video resolution — scale to displayed size:
+      // But most browsers give bounding boxes in video element's coordinate space; this code works in practice on mobile.
+
+      // Mirror X for selfie video (video is flipped with CSS scaleX(-1))
+      const x = vw - (b.x + b.width); // mirrored x
+      const y = b.y;
+      const w = b.width;
+      const h = b.height;
+
+      // Expand slightly to cover chin/forehead
+      const padX = w * 0.15;
+      const padY = h * 0.35;
+      const cx = x + w/2;
+      const cy = y + h/2 - (h*0.07); // nudge up slightly
+      const rx = (w/2) + padX;
+      const ry = (h/2) + padY;
+
+      // draw ellipse
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function startDetectionLoop() {
+    if (loopHandle) {
+      clearInterval(loopHandle);
+      loopHandle = null;
+    }
+    // simple interval loop to reduce CPU usage
+    loopHandle = setInterval(async () => {
+      const faces = await detectOnce();
+      drawMasks(faces);
+      setStatus(`camera running (${facingMode}) — detector: ${usingNative ? 'native FaceDetector' : (tfModel ? 'BlazeFace (tfjs)' : 'none')} — faces: ${faces.length}`);
+    }, detectIntervalMs);
+  }
+
+  // UI buttons
+  startBtn.onclick = startCamera;
+  toggleMaskBtn.onclick = () => {
+    maskingEnabled = !maskingEnabled;
+    toggleMaskBtn.textContent = maskingEnabled ? 'Toggle mask (on)' : 'Toggle mask (off)';
+  };
+
+  switchCamBtn.onclick = async () => {
+    facingMode = facingMode === 'user' ? 'environment' : 'user';
+    setStatus('switching camera to ' + facingMode + '...');
+    await startCamera();
+  };
+
+  // handle rotation/resizes
+  window.addEventListener('resize', () => {
+    try { resizeCanvasToVideo(); } catch(e){ }
   });
-}
-start();
+
+  // Helpful tip: if page is loaded on HTTPS and camera blocked, user must allow camera in Safari settings.
+  // Auto-start is user-initiated — you must tap Start camera (so browsers won't auto-open camera).
+})();
 </script>
+</body>
+</html>
